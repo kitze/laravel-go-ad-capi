@@ -314,19 +314,7 @@ func cleanCheckoutEntry(v any) string {
 }
 
 func extractExternalReferrerHost(raw string, selfDomains []string) string {
-	s := strings.TrimSpace(raw)
-	if s == "" {
-		return ""
-	}
-	host := s
-	if strings.Contains(s, "://") {
-		if u, err := url.Parse(s); err == nil && u.Hostname() != "" {
-			host = u.Hostname()
-		} else {
-			return ""
-		}
-	}
-	host = strings.ToLower(strings.TrimPrefix(host, "www."))
+	host := NormalizeDomainHost(raw)
 	if host == "" || host == "localhost" || len(host) > 120 {
 		return ""
 	}

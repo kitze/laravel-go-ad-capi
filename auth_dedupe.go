@@ -117,11 +117,20 @@ type DedupeStore interface {
 	Claim(ctx context.Context, key string, ttl time.Duration) (bool, error)
 }
 
-// MemoryDedupeStore is a thread-safe in-memory DedupeStore with automatic expiry pruning.
+// ReleasableDedupeStore is an optional DedupeStore extension that allows releasing
+// a claimed key when enqueueing or dispatch fails transiently so retries succeed.
+type ReleasableDedupeStore interface {
+	DedupeStore
+	Release(ctx context.Context, key string) error
+}
+
+// MemoryDedupeStore is a thread-safe in-memory DedupeStore with periodic expiry pruning.
+// Its zero value is ready to use.
 type MemoryDedupeStore struct {
-	mu      sync.Mutex
-	entries map[string]time.Time
-	now     func() time.Time
+	mu        sync.Mutex
+	entries   map[string]time.Time
+	nextPrune time.Time
+	now       func() time.Time
 }
 
 // NewMemoryDedupeStore creates an empty MemoryDedupeStore.
@@ -146,12 +155,16 @@ func (s *MemoryDedupeStore) Claim(_ context.Context, key string, ttl time.Durati
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	if len(s.entries) > 1024 {
+	if s.entries == nil {
+		s.entries = make(map[string]time.Time)
+	}
+	if len(s.entries) > 1024 && !now.Before(s.nextPrune) {
 		for k, exp := range s.entries {
 			if !exp.After(now) {
 				delete(s.entries, k)
 			}
 		}
+		s.nextPrune = now.Add(time.Minute)
 	}
 	if exp, ok := s.entries[key]; ok && exp.After(now) {
 		return false, nil
@@ -161,6 +174,20 @@ func (s *MemoryDedupeStore) Claim(_ context.Context, key string, ttl time.Durati
 	}
 	s.entries[key] = now.Add(ttl)
 	return true, nil
+}
+
+// Release removes a previously claimed key so a retryable failure can be retried.
+func (s *MemoryDedupeStore) Release(_ context.Context, key string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	delete(s.entries, key)
+	return nil
+}
+
+func buildDedupeKey(startupSlug, provider, eventName, eventID string) string {
+	tuple, _ := json.Marshal([]string{startupSlug, provider, eventName, eventID})
+	sum := sha256.Sum256(tuple)
+	return "ad_capi:v2:" + hex.EncodeToString(sum[:])
 }
 
 // EnqueueFunc optionally hands a verified, deduplicated conversion event to a
@@ -178,7 +205,11 @@ func HandleInternalRequest(
 	dispatcher *Dispatcher,
 	enqueueFn EnqueueFunc,
 ) (int, map[string]any) {
-	ok, status, reason := VerifyInternalAuth(headers, rawBody, secret, time.Now())
+	now := time.Now()
+	if dispatcher != nil && dispatcher.Now != nil {
+		now = dispatcher.Now()
+	}
+	ok, status, reason := VerifyInternalAuth(headers, rawBody, secret, now)
 	if !ok {
 		return status, map[string]any{"ok": false, "error": reason}
 	}
@@ -199,11 +230,21 @@ func HandleInternalRequest(
 	if parsed.StartupSlug == "" && parsed.Metadata != nil {
 		parsed.StartupSlug = ExtractStartupSlugFromMetadata(parsed.Metadata)
 	}
+	eventUnix := ResolveEventUnixSeconds(parsed.EventTime, now)
+	parsed.EventTime = eventUnix
 	if parsed.Attribution == nil && parsed.Metadata != nil {
-		parsed.Attribution = ExtractAttributionFromMetadata(parsed.Metadata, ResolveEventUnixSeconds(parsed.EventTime, time.Now()))
+		parsed.Attribution = ExtractAttributionFromMetadata(parsed.Metadata, eventUnix)
 	}
 
-	dedupeKey := fmt.Sprintf("ad_capi:%s:%s:%s", parsed.Provider, parsed.EventName, parsed.EventID)
+	canonicalStartup := NormalizeStartupSlug(parsed.StartupSlug)
+	if dispatcher != nil {
+		if dest := dispatcher.resolveDestination(parsed, nil); dest.StartupSlug != "" {
+			canonicalStartup = dest.StartupSlug
+		}
+	}
+
+	dedupeKey := buildDedupeKey(canonicalStartup, parsed.Provider, parsed.EventName, parsed.EventID)
+	claimedDedupe := false
 	if dedupe != nil {
 		claimed, err := dedupe.Claim(ctx, dedupeKey, DefaultDedupeTTL)
 		if err != nil {
@@ -214,23 +255,63 @@ func HandleInternalRequest(
 				"duplicate": true,
 				"eventId":   parsed.EventID,
 			}
+		} else {
+			claimedDedupe = true
 		}
 	}
 
-	if enqueueFn != nil {
-		if err := enqueueFn(ctx, parsed); err == nil {
-			return http.StatusAccepted, map[string]any{
-				"ok":       true,
-				"enqueued": true,
-				"eventId":  parsed.EventID,
+	releaseDedupe := func() {
+		if !claimedDedupe || dedupe == nil {
+			return
+		}
+		if rel, ok := dedupe.(ReleasableDedupeStore); ok {
+			if err := rel.Release(ctx, dedupeKey); err != nil {
+				slog.Warn("adcapi: failed to release dedupe claim", "error", err)
 			}
 		}
 	}
 
+	if enqueueFn != nil {
+		if err := enqueueFn(ctx, parsed); err != nil {
+			releaseDedupe()
+			return http.StatusServiceUnavailable, map[string]any{
+				"ok":        false,
+				"retryable": true,
+				"error":     "Failed to enqueue conversion event",
+				"eventId":   parsed.EventID,
+			}
+		}
+		return http.StatusAccepted, map[string]any{
+			"ok":       true,
+			"enqueued": true,
+			"eventId":  parsed.EventID,
+		}
+	}
+
 	if dispatcher == nil {
-		dispatcher = &Dispatcher{}
+		releaseDedupe()
+		return http.StatusServiceUnavailable, map[string]any{
+			"ok":    false,
+			"error": "Conversion dispatcher is not configured",
+		}
 	}
 	report := dispatcher.Dispatch(ctx, parsed, nil)
+	if report.HasRetryableFailure {
+		releaseDedupe()
+		return http.StatusBadGateway, map[string]any{
+			"ok":        false,
+			"retryable": true,
+			"report":    report,
+		}
+	}
+	if report.RoutingStatus == RoutingUnconfigured || report.RoutingStatus == RoutingInvalidConfig {
+		releaseDedupe()
+		return http.StatusServiceUnavailable, map[string]any{
+			"ok":     false,
+			"error":  fmt.Sprintf("Ad CAPI routing status: %s", report.RoutingStatus),
+			"report": report,
+		}
+	}
 	return http.StatusOK, map[string]any{
 		"ok":     true,
 		"report": report,

@@ -115,6 +115,7 @@ func GlobalConfigFromEnv(env map[string]string) PlatformConfig {
 		GoogleAdsConversionActionID: envLookup(env, "GOOGLE_ADS_CONVERSION_ACTION_ID"),
 		GoogleAdsDeveloperToken:     envLookup(env, "GOOGLE_ADS_DEVELOPER_TOKEN"),
 		GoogleAdsLoginCustomerID:    envLookup(env, "GOOGLE_ADS_LOGIN_CUSTOMER_ID"),
+		GoogleAdsAPIVersion:         firstNonEmpty(envLookup(env, "GOOGLE_ADS_API_VERSION"), DefaultGoogleAdsAPIVersion),
 		GoogleAdsClientID:           envLookup(env, "GOOGLE_ADS_CLIENT_ID"),
 		GoogleAdsClientSecret:       envLookup(env, "GOOGLE_ADS_CLIENT_SECRET"),
 		GoogleAdsRefreshToken:       envLookup(env, "GOOGLE_ADS_REFRESH_TOKEN"),
@@ -257,6 +258,7 @@ func resolveFromParsed(event ConversionEvent, parsed *ParsedStartupConfig, env m
 		cfg.GoogleAdsConversionActionID = strings.TrimSpace(entry.GoogleAds.ConversionActionID)
 		cfg.GoogleAdsDeveloperToken = firstNonEmpty(entry.GoogleAds.DeveloperToken, envLookup(env, "GOOGLE_ADS_DEVELOPER_TOKEN"))
 		cfg.GoogleAdsLoginCustomerID = firstNonEmpty(entry.GoogleAds.LoginCustomerID, envLookup(env, "GOOGLE_ADS_LOGIN_CUSTOMER_ID"))
+		cfg.GoogleAdsAPIVersion = firstNonEmpty(entry.GoogleAds.APIVersion, envLookup(env, "GOOGLE_ADS_API_VERSION"), DefaultGoogleAdsAPIVersion)
 		hasStartupAuth := entry.GoogleAds.ClientID != "" || entry.GoogleAds.ClientSecret != "" || entry.GoogleAds.RefreshToken != "" || entry.GoogleAds.AccessToken != ""
 		if hasStartupAuth {
 			cfg.GoogleAdsClientID = strings.TrimSpace(entry.GoogleAds.ClientID)

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"math"
@@ -13,6 +14,17 @@ import (
 	"sync"
 	"time"
 )
+
+func roundCurrencyAmount(amount float64, currency string) float64 {
+	switch strings.ToUpper(strings.TrimSpace(currency)) {
+	case "BIF", "CLP", "DJF", "GNF", "ISK", "JPY", "KMF", "KRW", "PYG", "RWF", "UGX", "VND", "VUV", "XAF", "XOF", "XPF":
+		return math.Round(amount)
+	case "BHD", "IQD", "JOD", "KWD", "LYD", "OMR", "TND":
+		return math.Round(amount*1000) / 1000
+	default:
+		return math.Round(amount*100) / 100
+	}
+}
 
 // BuildMetaRequestBody constructs a Meta Conversions API v21+ request payload
 // with SHA-256 PII normalization (em, ph, fn, ln, external_id) and fbc synthesis.
@@ -40,7 +52,7 @@ func BuildMetaRequestBody(event ConversionEvent, testEventCode string, now time.
 		}
 		fbc := event.Attribution.FBC
 		if fbc == "" && event.Attribution.FBCLID != "" {
-			fbc = fmt.Sprintf("fb.1.%d.%s", ts, event.Attribution.FBCLID)
+			fbc = synthesizeFBC(event.Attribution.FBCLID, ts)
 		}
 		if fbc != "" {
 			userData["fbc"] = fbc
@@ -53,9 +65,10 @@ func BuildMetaRequestBody(event ConversionEvent, testEventCode string, now time.
 		userData["client_user_agent"] = event.ClientUserAgent
 	}
 
+	currency := strings.ToUpper(firstNonEmpty(event.Currency, "USD"))
 	customData := map[string]any{
-		"value":    math.Round(event.Amount*100) / 100,
-		"currency": strings.ToUpper(firstNonEmpty(event.Currency, "USD")),
+		"value":    roundCurrencyAmount(event.Amount, currency),
+		"currency": currency,
 		"order_id": event.EventID,
 	}
 	if cn := firstNonEmpty(event.ProjectName, event.ProductName); cn != "" {
@@ -91,19 +104,20 @@ func BuildGoogleAdsRequestBody(event ConversionEvent, customerID, conversionActi
 	if event.Attribution != nil {
 		gclid = strings.TrimSpace(event.Attribution.GCLID)
 	}
-	hashedEmail := HashNormalizedEmail(event.Email)
-	hashedPhone := HashNormalizedPhone(event.Phone)
+	hashedEmail := HashGoogleAdsEmail(event.Email)
+	hashedPhone := HashGoogleAdsPhone(event.Phone)
 	if gclid == "" && hashedEmail == "" && hashedPhone == "" {
 		return nil
 	}
 	cleanCID := strings.ReplaceAll(strings.TrimSpace(customerID), "-", "")
 	ts := ResolveEventUnixSeconds(event.EventTime, now)
 	dt := time.Unix(ts, 0).UTC().Format("2006-01-02 15:04:05+00:00")
+	currency := strings.ToUpper(firstNonEmpty(event.Currency, "USD"))
 	conv := map[string]any{
 		"conversionAction":   fmt.Sprintf("customers/%s/conversionActions/%s", cleanCID, strings.TrimSpace(conversionActionID)),
 		"conversionDateTime": dt,
-		"conversionValue":    math.Round(event.Amount*100) / 100,
-		"currencyCode":       strings.ToUpper(firstNonEmpty(event.Currency, "USD")),
+		"conversionValue":    roundCurrencyAmount(event.Amount, currency),
+		"currencyCode":       currency,
 		"orderId":            event.EventID,
 	}
 	if gclid != "" {
@@ -152,9 +166,10 @@ func BuildTikTokRequestBody(event ConversionEvent, pixelID, testEventCode string
 	if event.ClientUserAgent != "" {
 		user["user_agent"] = event.ClientUserAgent
 	}
+	currency := strings.ToUpper(firstNonEmpty(event.Currency, "USD"))
 	props := map[string]any{
-		"value":    math.Round(event.Amount*100) / 100,
-		"currency": strings.ToUpper(firstNonEmpty(event.Currency, "USD")),
+		"value":    roundCurrencyAmount(event.Amount, currency),
+		"currency": currency,
 		"order_id": event.EventID,
 	}
 	if event.ProductID != "" {
@@ -195,6 +210,34 @@ type Dispatcher struct {
 	GoogleAdsBaseURL string // optional override (default https://googleads.googleapis.com)
 	TikTokEndpoint   string // optional override (default https://business-api.tiktok.com/open_api/v1.3/event/track/)
 	Now              func() time.Time
+
+	defaultTokenCacheOnce sync.Once
+	defaultTokenCache     *GoogleAdsTokenCache
+}
+
+func (d *Dispatcher) googleTokenCache() *GoogleAdsTokenCache {
+	if d.GoogleTokenCache != nil {
+		return d.GoogleTokenCache
+	}
+	d.defaultTokenCacheOnce.Do(func() {
+		d.defaultTokenCache = NewGoogleAdsTokenCache("")
+	})
+	return d.defaultTokenCache
+}
+
+func (d *Dispatcher) resolveDestination(event ConversionEvent, explicitCfg *PlatformConfig) ResolvedDestination {
+	if explicitCfg != nil {
+		return ResolvedDestination{
+			Status:      RoutingExplicitConfig,
+			StartupSlug: NormalizeStartupSlug(event.StartupSlug),
+			Config:      *explicitCfg,
+		}
+	}
+	if d.StartupConfig != nil {
+		allowFallback := strings.EqualFold(envLookup(d.Env, "AD_CAPI_ALLOW_GLOBAL_FALLBACK"), "true")
+		return resolveFromParsed(event, d.StartupConfig, d.Env, allowFallback)
+	}
+	return ResolveDestination(event, d.Env)
 }
 
 func (d *Dispatcher) nowTime() time.Time {
@@ -207,19 +250,7 @@ func (d *Dispatcher) nowTime() time.Time {
 // Dispatch resolves the startup destination (unless explicitCfg is supplied) and
 // dispatches concurrently to Meta, Google Ads, and TikTok.
 func (d *Dispatcher) Dispatch(ctx context.Context, event ConversionEvent, explicitCfg *PlatformConfig) DispatchReport {
-	var dest ResolvedDestination
-	if explicitCfg != nil {
-		dest = ResolvedDestination{
-			Status:      RoutingExplicitConfig,
-			StartupSlug: NormalizeStartupSlug(event.StartupSlug),
-			Config:      *explicitCfg,
-		}
-	} else if d.StartupConfig != nil {
-		allowFallback := strings.EqualFold(envLookup(d.Env, "AD_CAPI_ALLOW_GLOBAL_FALLBACK"), "true")
-		dest = resolveFromParsed(event, d.StartupConfig, d.Env, allowFallback)
-	} else {
-		dest = ResolveDestination(event, d.Env)
-	}
+	dest := d.resolveDestination(event, explicitCfg)
 
 	client := d.HTTPClient
 	if client == nil {
@@ -278,9 +309,28 @@ func (d *Dispatcher) postJSON(ctx context.Context, platform, endpoint string, he
 		return PlatformResult{Platform: platform, Status: "failed", Retryable: true, Error: err.Error()}
 	}
 	defer resp.Body.Close()
-	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 256<<10))
+	const maxRespBody = 256 << 10
+	respBody, readErr := io.ReadAll(io.LimitReader(resp.Body, maxRespBody+1))
+	if readErr != nil {
+		return PlatformResult{
+			Platform:   platform,
+			Status:     "failed",
+			HTTPStatus: resp.StatusCode,
+			Retryable:  true,
+			Error:      fmt.Sprintf("read response body: %v", readErr),
+		}
+	}
 	if resp.StatusCode >= 200 && resp.StatusCode < 300 {
-		return PlatformResult{Platform: platform, Status: "sent", HTTPStatus: resp.StatusCode}
+		if len(respBody) > maxRespBody {
+			return PlatformResult{
+				Platform:   platform,
+				Status:     "failed",
+				HTTPStatus: resp.StatusCode,
+				Retryable:  false,
+				Error:      "response body exceeds size limit",
+			}
+		}
+		return validatePlatformResponse(platform, resp.StatusCode, respBody)
 	}
 	retryable := resp.StatusCode == http.StatusRequestTimeout || resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode >= 500
 	return PlatformResult{
@@ -289,6 +339,77 @@ func (d *Dispatcher) postJSON(ctx context.Context, platform, endpoint string, he
 		HTTPStatus: resp.StatusCode,
 		Retryable:  retryable,
 		Error:      fmt.Sprintf("HTTP %d", resp.StatusCode),
+	}
+}
+
+func validatePlatformResponse(platform string, statusCode int, body []byte) PlatformResult {
+	switch platform {
+	case "meta":
+		var parsed struct {
+			EventsReceived *int            `json:"events_received"`
+			Error          json.RawMessage `json:"error"`
+		}
+		if err := json.Unmarshal(body, &parsed); err != nil {
+			return PlatformResult{Platform: platform, Status: "failed", HTTPStatus: statusCode, Error: fmt.Sprintf("malformed meta response: %v", err)}
+		}
+		if len(bytes.TrimSpace(parsed.Error)) > 0 && string(bytes.TrimSpace(parsed.Error)) != "null" {
+			return PlatformResult{Platform: platform, Status: "failed", HTTPStatus: statusCode, Error: "meta returned application error"}
+		}
+		if parsed.EventsReceived == nil || *parsed.EventsReceived < 1 {
+			return PlatformResult{Platform: platform, Status: "failed", HTTPStatus: statusCode, Error: "meta did not acknowledge received event"}
+		}
+		return PlatformResult{Platform: platform, Status: "sent", HTTPStatus: statusCode}
+
+	case "google_ads":
+		var parsed struct {
+			PartialFailureError *struct {
+				Code    int    `json:"code"`
+				Message string `json:"message"`
+			} `json:"partialFailureError"`
+			Results []json.RawMessage `json:"results"`
+		}
+		if err := json.Unmarshal(body, &parsed); err != nil {
+			return PlatformResult{Platform: platform, Status: "failed", HTTPStatus: statusCode, Error: fmt.Sprintf("malformed google_ads response: %v", err)}
+		}
+		if parsed.PartialFailureError != nil {
+			// gRPC status codes: 4=DEADLINE_EXCEEDED, 8=RESOURCE_EXHAUSTED, 10=ABORTED, 13=INTERNAL, 14=UNAVAILABLE.
+			code := parsed.PartialFailureError.Code
+			retryable := code == 4 || code == 8 || code == 10 || code == 13 || code == 14
+			msg := strings.TrimSpace(parsed.PartialFailureError.Message)
+			if msg == "" {
+				msg = fmt.Sprintf("google_ads partialFailureError code %d", code)
+			}
+			return PlatformResult{Platform: platform, Status: "failed", HTTPStatus: statusCode, Retryable: retryable, Error: msg}
+		}
+		if len(parsed.Results) < 1 {
+			return PlatformResult{Platform: platform, Status: "failed", HTTPStatus: statusCode, Error: "google_ads returned empty conversion results"}
+		}
+		return PlatformResult{Platform: platform, Status: "sent", HTTPStatus: statusCode}
+
+	case "tiktok":
+		var parsed struct {
+			Code    *int   `json:"code"`
+			Message string `json:"message"`
+		}
+		if err := json.Unmarshal(body, &parsed); err != nil {
+			return PlatformResult{Platform: platform, Status: "failed", HTTPStatus: statusCode, Error: fmt.Sprintf("malformed tiktok response: %v", err)}
+		}
+		if parsed.Code == nil {
+			return PlatformResult{Platform: platform, Status: "failed", HTTPStatus: statusCode, Error: "tiktok response missing code"}
+		}
+		if *parsed.Code != 0 {
+			// TikTok 40100 (rate limit) and 5xxxx (server errors) are transient.
+			retryable := *parsed.Code == 40100 || *parsed.Code >= 50000
+			msg := strings.TrimSpace(parsed.Message)
+			if msg == "" {
+				msg = fmt.Sprintf("tiktok error code %d", *parsed.Code)
+			}
+			return PlatformResult{Platform: platform, Status: "failed", HTTPStatus: statusCode, Retryable: retryable, Error: msg}
+		}
+		return PlatformResult{Platform: platform, Status: "sent", HTTPStatus: statusCode}
+
+	default:
+		return PlatformResult{Platform: platform, Status: "sent", HTTPStatus: statusCode}
 	}
 }
 
@@ -313,37 +434,70 @@ func (d *Dispatcher) dispatchGoogleAds(ctx context.Context, event ConversionEven
 	if cfg.GoogleAdsCustomerID == "" || cfg.GoogleAdsConversionActionID == "" || cfg.GoogleAdsDeveloperToken == "" {
 		return PlatformResult{Platform: "google_ads", Status: "skipped_unconfigured"}
 	}
-	bearer := cfg.GoogleAdsAccessToken
-	if bearer == "" && cfg.GoogleAdsClientID != "" && cfg.GoogleAdsClientSecret != "" && cfg.GoogleAdsRefreshToken != "" {
-		cache := d.GoogleTokenCache
-		if cache == nil {
-			cache = NewGoogleAdsTokenCache("")
-		}
-		tok, err := cache.GetAccessToken(ctx, cfg.GoogleAdsClientID, cfg.GoogleAdsClientSecret, cfg.GoogleAdsRefreshToken, client)
-		if err != nil {
-			return PlatformResult{Platform: "google_ads", Status: "failed", Retryable: true, Error: err.Error()}
-		}
-		bearer = tok
-	}
-	if bearer == "" {
+	hasOAuth := cfg.GoogleAdsClientID != "" && cfg.GoogleAdsClientSecret != "" && cfg.GoogleAdsRefreshToken != ""
+	if cfg.GoogleAdsAccessToken == "" && !hasOAuth {
 		return PlatformResult{Platform: "google_ads", Status: "skipped_unconfigured"}
 	}
 	body := BuildGoogleAdsRequestBody(event, cfg.GoogleAdsCustomerID, cfg.GoogleAdsConversionActionID, now)
 	if body == nil {
 		return PlatformResult{Platform: "google_ads", Status: "skipped_no_identifier"}
 	}
+
+	var (
+		cache     *GoogleAdsTokenCache
+		usedOAuth bool
+		bearer    = cfg.GoogleAdsAccessToken
+	)
+	fetchToken := func() (string, *PlatformResult) {
+		if bearer != "" {
+			return bearer, nil
+		}
+		cache = d.googleTokenCache()
+		usedOAuth = true
+		tok, err := cache.GetAccessToken(ctx, cfg.GoogleAdsClientID, cfg.GoogleAdsClientSecret, cfg.GoogleAdsRefreshToken, client)
+		if err != nil {
+			retryable := true
+			var oauthErr *GoogleOAuthError
+			if errors.As(err, &oauthErr) {
+				retryable = oauthErr.Retryable
+			}
+			return "", &PlatformResult{Platform: "google_ads", Status: "failed", Retryable: retryable, Error: err.Error()}
+		}
+		return tok, nil
+	}
+
+	tok, failRes := fetchToken()
+	if failRes != nil {
+		return *failRes
+	}
+
 	base := firstNonEmpty(d.GoogleAdsBaseURL, DefaultGoogleAdsBaseURL)
+	ver := firstNonEmpty(cfg.GoogleAdsAPIVersion, DefaultGoogleAdsAPIVersion)
 	cleanCID := strings.ReplaceAll(cfg.GoogleAdsCustomerID, "-", "")
-	endpoint := fmt.Sprintf("%s/%s/customers/%s:uploadClickConversions", strings.TrimRight(base, "/"), DefaultGoogleAdsAPIVersion, url.PathEscape(cleanCID))
-	headers := map[string]string{
-		"Content-Type":    "application/json",
-		"Authorization":   "Bearer " + bearer,
-		"developer-token": cfg.GoogleAdsDeveloperToken,
+	endpoint := fmt.Sprintf("%s/%s/customers/%s:uploadClickConversions", strings.TrimRight(base, "/"), url.PathEscape(ver), url.PathEscape(cleanCID))
+	makeHeaders := func(accessToken string) map[string]string {
+		headers := map[string]string{
+			"Content-Type":    "application/json",
+			"Authorization":   "Bearer " + accessToken,
+			"developer-token": cfg.GoogleAdsDeveloperToken,
+		}
+		if cfg.GoogleAdsLoginCustomerID != "" {
+			headers["login-customer-id"] = strings.ReplaceAll(cfg.GoogleAdsLoginCustomerID, "-", "")
+		}
+		return headers
 	}
-	if cfg.GoogleAdsLoginCustomerID != "" {
-		headers["login-customer-id"] = strings.ReplaceAll(cfg.GoogleAdsLoginCustomerID, "-", "")
+
+	res := d.postJSON(ctx, "google_ads", endpoint, makeHeaders(tok), body, client)
+	if usedOAuth && res.HTTPStatus == http.StatusUnauthorized {
+		cache.InvalidateToken(cfg.GoogleAdsClientID, cfg.GoogleAdsClientSecret, cfg.GoogleAdsRefreshToken, tok)
+		bearer = ""
+		refreshed, refreshFail := fetchToken()
+		if refreshFail != nil {
+			return *refreshFail
+		}
+		res = d.postJSON(ctx, "google_ads", endpoint, makeHeaders(refreshed), body, client)
 	}
-	return d.postJSON(ctx, "google_ads", endpoint, headers, body, client)
+	return res
 }
 
 func (d *Dispatcher) dispatchTikTok(ctx context.Context, event ConversionEvent, cfg PlatformConfig, client *http.Client, now time.Time) PlatformResult {
